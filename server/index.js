@@ -1,7 +1,6 @@
-require("dotenv").config();
-
-const fs = require("fs");
 const path = require("path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
+
 const express = require("express");
 const nodemailer = require("nodemailer");
 const Stripe = require("stripe");
@@ -12,19 +11,11 @@ const WEBHOOK_SECRET = (process.env.STRIPE_WEBHOOK_SECRET || "").trim();
 const MAIL_USER = (process.env.NODEMAILER_USER || "").trim();
 const MAIL_PASS = (process.env.NODEMAILER_PASSWORD || "").replace(/\s+/g, "");
 
-if (!STRIPE_SECRET_KEY.startsWith("sk_")) {
-  console.error("STRIPE_SECRET_KEY is missing from server/.env");
-  process.exit(1);
-}
-
-const stripe = new Stripe(STRIPE_SECRET_KEY);
+const stripe = STRIPE_SECRET_KEY.startsWith("sk_") ? new Stripe(STRIPE_SECRET_KEY) : null;
 const app = express();
 const shopFile = path.join(__dirname, "..", "urban_tuxedo.html");
-const dataDir = path.join(__dirname, "data");
-const pendingFile = path.join(dataDir, "pending.json");
-const sentFile = path.join(dataDir, "sent.json");
 
-fs.mkdirSync(dataDir, { recursive: true });
+app.set("trust proxy", 1);
 
 const mailer = nodemailer.createTransport({
   service: process.env.NODEMAILER_SERVICE || "gmail",
@@ -34,31 +25,14 @@ const mailer = nodemailer.createTransport({
   },
 });
 
-function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (err) {
-    return {};
+function requireStripe() {
+  if (!stripe) {
+    const error = new Error("STRIPE_SECRET_KEY is not configured.");
+    error.status = 500;
+    throw error;
   }
+  return stripe;
 }
-
-function writeJson(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data));
-}
-
-function releaseStuckSends() {
-  const sent = readJson(sentFile);
-  let changed = false;
-  Object.keys(sent).forEach((id) => {
-    if (sent[id] === "sending") {
-      delete sent[id];
-      changed = true;
-    }
-  });
-  if (changed) writeJson(sentFile, sent);
-}
-
-releaseStuckSends();
 
 function money(amount) {
   const n = Number(amount);
@@ -198,24 +172,91 @@ async function sendOrderEmail(order, paid) {
   });
 }
 
-async function sendPaidEmailOnce(sessionId, order) {
-  const sent = readJson(sentFile);
-  if (sent[sessionId] === "sent") return { emailed: true };
-  if (sent[sessionId] === "sending") {
-    return { emailed: false, emailError: "The confirmation email is already being sent." };
+async function getPaymentIntent(stripeClient, session) {
+  if (!session.payment_intent) return null;
+  if (typeof session.payment_intent === "object") return session.payment_intent;
+  return stripeClient.paymentIntents.retrieve(session.payment_intent);
+}
+
+async function buildOrderFromStripeSession(stripeClient, session) {
+  const meta = session.metadata || {};
+  if (!meta.orderId) return null;
+
+  const lineItemsPage = await stripeClient.checkout.sessions.listLineItems(session.id, {
+    limit: 100,
+    expand: ["data.price.product"],
+  });
+
+  const items = lineItemsPage.data.map((li) => {
+    const product = li.price && typeof li.price.product === "object" ? li.price.product : null;
+    const productMeta = (product && product.metadata) || {};
+    const qty = Number(li.quantity) || 1;
+    const unitAmount =
+      li.price && li.price.unit_amount != null
+        ? Number(li.price.unit_amount)
+        : Math.round(Number(li.amount_subtotal || 0) / qty);
+    return {
+      name: (product && product.name) || li.description || "Item",
+      color: productMeta.color || "",
+      size: productMeta.size || "",
+      qty,
+      price: Math.round(unitAmount) / 100,
+    };
+  });
+
+  const computedSubtotal = Math.round(items.reduce((sum, item) => sum + item.price * item.qty, 0) * 100) / 100;
+  const subtotal = meta.subtotal !== undefined && meta.subtotal !== "" ? Number(meta.subtotal) : computedSubtotal;
+  const discount = meta.discount !== undefined && meta.discount !== "" ? Number(meta.discount) : 0;
+
+  return {
+    orderId: meta.orderId,
+    createdAt: meta.createdAt || orderStamp(),
+    customerName: meta.customerName || (session.customer_details && session.customer_details.name) || "",
+    email: meta.email || (session.customer_details && session.customer_details.email) || "",
+    phone: meta.phone || (session.customer_details && session.customer_details.phone) || "",
+    address: meta.address || "",
+    paymentMethod: "Stripe",
+    paymentDetails: { methodLabel: "Stripe" },
+    items,
+    promoCode: meta.promoCode || "",
+    subtotal: Number.isFinite(subtotal) ? subtotal : computedSubtotal,
+    discount: Number.isFinite(discount) ? discount : 0,
+    total: Math.round(Number(session.amount_total || 0)) / 100,
+    status: "Confirmed",
+  };
+}
+
+async function sendPaidEmailOnce(stripeClient, session, order) {
+  const pi = await getPaymentIntent(stripeClient, session);
+  const emailState = (pi && pi.metadata && pi.metadata.confirmationEmail) || "";
+  if (emailState === "sent") return { emailed: true };
+  if (emailState.startsWith("sending:")) {
+    const startedAt = Number(emailState.slice("sending:".length));
+    if (Number.isFinite(startedAt) && Date.now() - startedAt < 120000) {
+      return { emailed: false, emailError: "The confirmation email is already being sent." };
+    }
   }
-  sent[sessionId] = "sending";
-  writeJson(sentFile, sent);
+
+  if (pi) {
+    await stripeClient.paymentIntents.update(pi.id, {
+      metadata: { confirmationEmail: `sending:${Date.now()}` },
+    });
+  }
+
   try {
     await sendOrderEmail(order, true);
-    const next = readJson(sentFile);
-    next[sessionId] = "sent";
-    writeJson(sentFile, next);
+    if (pi) {
+      await stripeClient.paymentIntents.update(pi.id, {
+        metadata: { confirmationEmail: "sent" },
+      });
+    }
     return { emailed: true };
   } catch (err) {
-    const next = readJson(sentFile);
-    if (next[sessionId] === "sending") delete next[sessionId];
-    writeJson(sentFile, next);
+    if (pi) {
+      await stripeClient.paymentIntents
+        .update(pi.id, { metadata: { confirmationEmail: "" } })
+        .catch(() => {});
+    }
     console.error("Confirmation email failed:", err.message);
     return {
       emailed: false,
@@ -231,24 +272,21 @@ function publicBase(req) {
 
 app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), async (req, res) => {
   if (!WEBHOOK_SECRET) return res.status(400).send("Webhook secret is not set.");
+  let stripeClient;
   let event;
   try {
-    event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], WEBHOOK_SECRET);
+    stripeClient = requireStripe();
+    event = stripeClient.webhooks.constructEvent(req.body, req.headers["stripe-signature"], WEBHOOK_SECRET);
   } catch (err) {
-    return res.status(400).send(`Webhook Error: ${err.message}`);
+    return res.status(err.status || 400).send(`Webhook Error: ${err.message}`);
   }
 
   if (event.type === "checkout.session.completed") {
     const session = event.data.object;
     if (session.payment_status === "paid") {
-      const pending = readJson(pendingFile);
-      const order = pending[session.id];
+      const order = await buildOrderFromStripeSession(stripeClient, session);
       if (order) {
-        order.total = Math.round(Number(session.amount_total || 0)) / 100;
-        order.status = "Confirmed";
-        order.paymentMethod = "Stripe";
-        order.paymentDetails = { methodLabel: "Stripe" };
-        await sendPaidEmailOnce(session.id, order);
+        await sendPaidEmailOnce(stripeClient, session, order);
       }
     }
   }
@@ -264,6 +302,7 @@ app.get("/api/health", (req, res) => {
 
 app.post("/api/checkout", async (req, res) => {
   try {
+    const stripeClient = requireStripe();
     const customer = parseCustomer(req.body.customer);
     const items = parseItems(req.body.items);
     const promo = discountRateFor(req.body.promoCode);
@@ -274,7 +313,7 @@ app.post("/api/checkout", async (req, res) => {
       return res.status(400).json({ error: "The order total is below the minimum card payment of £0.30." });
     }
 
-    const stripeCustomer = await stripe.customers.create({
+    const stripeCustomer = await stripeClient.customers.create({
       email: customer.email,
       name: customer.name,
       phone: customer.phone,
@@ -298,7 +337,7 @@ app.post("/api/checkout", async (req, res) => {
 
     let discounts;
     if (promo.rate > 0) {
-      const coupon = await stripe.coupons.create({
+      const coupon = await stripeClient.coupons.create({
         percent_off: promo.rate * 100,
         duration: "once",
         max_redemptions: 1,
@@ -308,7 +347,7 @@ app.post("/api/checkout", async (req, res) => {
     }
 
     const base = publicBase(req);
-    const session = await stripe.checkout.sessions.create({
+    const session = await stripeClient.checkout.sessions.create({
       mode: "payment",
       customer: stripeCustomer.id,
       payment_method_types: ["card"],
@@ -320,6 +359,10 @@ app.post("/api/checkout", async (req, res) => {
           product_data: {
             name: item.name,
             description: [item.color, item.size ? "Size " + item.size : ""].filter(Boolean).join(" · ") || undefined,
+            metadata: {
+              color: item.color || "",
+              size: item.size || "",
+            },
           },
         },
       })),
@@ -331,14 +374,20 @@ app.post("/api/checkout", async (req, res) => {
         description: `Urban Tuxedo ${orderId}`,
         metadata: { orderId },
       },
-      metadata: { orderId },
+      metadata: {
+        orderId,
+        createdAt: order.createdAt,
+        customerName: order.customerName,
+        email: order.email,
+        phone: order.phone,
+        address: order.address,
+        promoCode: order.promoCode || "",
+        subtotal: String(order.subtotal),
+        discount: String(order.discount),
+      },
       success_url: `${base}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${base}/?checkout=cancel`,
     });
-
-    const pending = readJson(pendingFile);
-    pending[session.id] = order;
-    writeJson(pendingFile, pending);
 
     res.json({ url: session.url, orderId });
   } catch (err) {
@@ -352,28 +401,26 @@ app.post("/api/checkout", async (req, res) => {
 
 app.post("/api/checkout/confirm", async (req, res) => {
   try {
+    const stripeClient = requireStripe();
     const sessionId = String(req.body.sessionId || "");
     if (!sessionId.startsWith("cs_")) {
       return res.status(400).json({ error: "Missing Stripe session." });
     }
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const session = await stripeClient.checkout.sessions.retrieve(sessionId, {
+      expand: ["payment_intent"],
+    });
     if (session.payment_status !== "paid") {
       return res.status(402).json({ error: "This payment is not complete." });
     }
-    const pending = readJson(pendingFile);
-    const order = pending[sessionId];
+    const order = await buildOrderFromStripeSession(stripeClient, session);
     if (!order) {
       return res.status(404).json({ error: "We could not find this checkout. Use the receipt email from Stripe if you were charged." });
     }
-    order.total = Math.round(Number(session.amount_total || 0)) / 100;
-    order.status = "Confirmed";
-    order.paymentMethod = "Stripe";
-    order.paymentDetails = { methodLabel: "Stripe" };
-    const emailResult = await sendPaidEmailOnce(sessionId, order);
+    const emailResult = await sendPaidEmailOnce(stripeClient, session, order);
     res.json({ order, ...emailResult });
   } catch (err) {
     console.error("Confirm failed:", err.message);
-    res.status(500).json({ error: "Could not confirm the Stripe payment." });
+    res.status(err.status || 500).json({ error: "Could not confirm the Stripe payment." });
   }
 });
 
@@ -424,10 +471,18 @@ app.get("/", (req, res) => {
   res.sendFile(shopFile);
 });
 
-app.listen(PORT, "127.0.0.1", () => {
-  console.log(`Urban Tuxedo is running at http://127.0.0.1:${PORT}`);
-  mailer.verify().then(
-    () => console.log("Order emails are ready."),
-    (err) => console.error("Order email login failed:", err.message)
-  );
-});
+if (require.main === module) {
+  if (!stripe) {
+    console.error("STRIPE_SECRET_KEY is missing from server/.env");
+    process.exit(1);
+  }
+  app.listen(PORT, "127.0.0.1", () => {
+    console.log(`Urban Tuxedo is running at http://127.0.0.1:${PORT}`);
+    mailer.verify().then(
+      () => console.log("Order emails are ready."),
+      (err) => console.error("Order email login failed:", err.message)
+    );
+  });
+}
+
+module.exports = app;

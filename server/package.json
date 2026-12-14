@@ -1,0 +1,16 @@
+{
+  "name": "urban-tuxedo-payments",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Serves the Urban Tuxedo shop and takes live Stripe payments in pounds.",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "nodemailer": "^6.10.0",
+    "stripe": "^17.7.0"
+  }
+}
